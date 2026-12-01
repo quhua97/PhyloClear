@@ -20,10 +20,25 @@ from ..tree_model import Tree, Node
 # Matches a "length=<number>" key inside a Nexus/Newick [&...] annotation.
 _LENGTH_RE = re.compile(r"(?i)length\s*=\s*([0-9.eE+-]+)")
 
+
+def _length_from_comment(content):
+    """Return the float after ``length=`` in a bracket-comment body, else None."""
+    m = _LENGTH_RE.search(content or "")
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
 _NUMBER = r"[-+]?(?:[0-9]*\.[0-9]+|[0-9]+\.?)(?:[eE][-+]?[0-9]+)?"
 # key:value or key=value pairs in a Newick square-bracket comment.
 _METRIC_RE = re.compile(r"([A-Za-z][A-Za-z0-9_-]*)\s*[:=]\s*(" + _NUMBER + r")")
 _SLASH_ITEM_RE = re.compile(r"^\s*(" + _NUMBER + r")\s*$")
+# A ``[&label=X]`` comment: numeric X is a support value (IQ-TREE bootstrap,
+# ASTRAL local posterior probability); a quoted X is a node/tip annotation.
+_LABEL_RE = re.compile(
+    r"label\s*[:=]\s*('[^']*'|\"[^\"]*\"|" + _NUMBER + r")", re.IGNORECASE)
 # Reserved NHX/Newick annotation keys that are not support metrics.
 _NON_METRIC_KEYS = {"length", "label", "name", "color", "r", "u"}
 
@@ -166,14 +181,11 @@ class _Parser:
         if end == -1:
             return None
         content = self.text[self.pos + 1:end]
-        m = _LENGTH_RE.search(content)
-        if not m:
+        value = _length_from_comment(content)
+        if value is None:
             return None
         self.pos = end + 1
-        try:
-            return float(m.group(1))
-        except ValueError:
-            return None
+        return value
 
     # -- recursive descent --------------------------------------------------
     def _parse_node(self):
@@ -242,18 +254,30 @@ class _Parser:
                     node.support_metrics["s%d" % i] = value
             else:
                 node.support_metrics["original"] = node.support
+        # 0.07: a support/annotation comment may sit *between* ")" and the
+        # branch length — IQ-TREE and ASTRAL write ``((a,b)[&label=100]:0.1)``.
+        # Read it before the branch length so the length that follows is not
+        # stranded, then read any trailing comment too.
+        pre_comment = self._read_comments()
         self._skip_ws()
+        # The branch length is explicit ":X" when present, otherwise fall back
+        # to a "[&length=X]" annotation inside the pre-comment or a trailing
+        # comment (the former is the only length source for some trees).
+        bl = None
         if self._peek() == ":":
-            node.branch_length = self._read_branch_length()
-        else:
+            bl = self._read_branch_length()
+        if bl is None:
+            bl = _length_from_comment(pre_comment)
+        if bl is None:
             bl = self._try_read_length_annotation()
-            if bl is not None:
-                node.branch_length = bl
+        if bl is not None:
+            node.branch_length = bl
         # QuartetScores puts qp-ic / lq-ic / eqp-ic in a bracket comment that
         # follows the branch length. Capture it for this very node.
         comment = self._read_comments()
-        if comment:
-            node.support_metrics.update(_parse_annotation_metrics(comment))
+        combined = ";".join(c for c in (pre_comment, comment) if c)
+        if combined:
+            _absorb_node_comment(node, combined)
         return node
 
 
@@ -294,6 +318,43 @@ def _parse_annotation_metrics(comment):
         except ValueError:
             continue
     return metrics
+
+
+def _parse_label_value(comment):
+    """Return ``("support", <float>)`` or ``("annotation", <str>)`` for a
+    ``label=...`` entry, or ``(None, None)`` when there is none.
+
+    A numeric ``[&label=100]`` is a support value; a quoted ``[&label="x"]``
+    is a node/tip annotation.
+    """
+    m = _LABEL_RE.search(comment)
+    if not m:
+        return (None, None)
+    raw = m.group(1)
+    if raw[:1] in ("'", '"'):
+        return ("annotation", raw[1:-1])
+    try:
+        return ("support", float(raw))
+    except ValueError:
+        return (None, None)
+
+
+def _absorb_node_comment(node, comment):
+    """Apply a bracket comment that belongs to ``node``.
+
+    * numeric ``label=``  -> support (IQ-TREE bootstrap / ASTRAL LPP); it fills
+      ``node.support`` and the ``original`` metric when the node has no other
+      internal label.
+    * quoted ``label=``    -> node annotation.
+    * other ``key:value`` -> QuartetScores IC scores (qp-ic / lq-ic / eqp-ic).
+    """
+    kind, value = _parse_label_value(comment)
+    if kind == "support" and node.support is None:
+        node.support = value
+        node.support_metrics["original"] = value
+    elif kind == "annotation":
+        node.annotations["annotation"] = value
+    node.support_metrics.update(_parse_annotation_metrics(comment))
 
 
 def support_fields_for(tree):

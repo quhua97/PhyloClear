@@ -156,6 +156,28 @@ class TreeLayout:
 
         rec(self.tree.root, 0.0)
         if align_tips:
+            # 0.46: in the cladogram ("branch diagram") style every terminal
+            # branching point -- a node whose children are ALL terminal units
+            # (tips or collapsed clades) -- is pinned to one vertical line.
+            # Previously only the TIPS were aligned, so terminal sister pairs
+            # at different depths had their fork points (the corner where the
+            # two terminal branches meet) scattered across several columns;
+            # the user's arrows pointed exactly at those corners.  Pinning the
+            # forks to the deepest fork's x keeps one full unit of horizontal
+            # space between a terminal fork and the aligned tip line, so the
+            # tree still reads as a cladogram (topology preserved, no branch
+            # lengths involved).  Hidden nodes below a collapsed clade are not
+            # terminal units and are deliberately left alone.
+            terminal_units = set(self._terminals())
+            terminal_forks = [
+                n for n in self.tree.nodes
+                if n.children and not n.is_leaf
+                and all(child in terminal_units for child in n.children)
+            ]
+            if terminal_forks:
+                fork_x = max(n.x for n in terminal_forks)
+                for n in terminal_forks:
+                    n.x = fork_x
             # Standard cladogram: pin every tip to the right edge so all taxa
             # are aligned, regardless of the tree's balance. Hidden tips (those
             # inside a collapsed clade) are pinned too, otherwise the collapsed
@@ -164,6 +186,21 @@ class TreeLayout:
             max_x = max((n.x for n in all_leaves), default=0.0)
             for leaf in all_leaves:
                 leaf.x = max_x
+
+            # 0.47: pinning every terminal fork to the deepest one made the
+            # incoming branches to shallow forks very long (the user's red
+            # boxes).  Pull each remaining internal node to one unit left of
+            # its SHALLOWEST child, in postorder, so every branch is ~1-2
+            # units long again (FigTree-like) while both the fork line and
+            # the tip line stay aligned.  Terminal forks, tips and collapsed
+            # triangles keep their positions.
+            pinned = set(terminal_forks) | set(all_leaves)
+            for node in self.tree.nodes:
+                if (node.is_leaf or node in pinned or not node.children
+                        or (node.collapsed and not node.is_leaf)
+                        or not self.is_visible(node)):
+                    continue
+                node.x = max(0.0, min(child.x for child in node.children) - 1.0)
 
     def _compute_radial(self, unit=False):
         terminals = self._terminals()

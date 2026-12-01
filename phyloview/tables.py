@@ -225,11 +225,16 @@ _NEUTRAL = {"bold": False, "italic": False, "color": None}
 _THEME_ORDER = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3",
                 "accent4", "accent5", "accent6", "hlink", "folHlink"]
 
-# Both Excel and WPS write ``<color theme="1"/>`` (and occasionally theme="0")
-# for the *automatic* font colour on almost every cell. That is not a colour
-# the user picked, so it must not override PhyloClear's own label colour. A
-# tinted variant of either slot IS a real choice and is kept.
-_AUTOMATIC_THEME_SLOTS = (0, 1)
+# Excel / WPS write ``<color theme="1"/>`` for the ordinary "Automatic"
+# (black) font, and occasionally ``theme="0"`` for white. Until 0.59 both
+# slots were treated as "not a real choice" and left to PhyloClear's own
+# label colour, which turned a black spreadsheet font into grey (#2C3E50)
+# on screen and in every export. 0.60 resolves theme 1 through the workbook's
+# colour scheme (dk1 = black in normal Office/WPS themes), so a black cell
+# really is black. Theme 0 (lt1 = white) is still ignored: white on the white
+# canvas would be invisible and is almost always an "automatic" placeholder.
+# A tinted variant of either slot is a real choice and is still kept.
+_AUTOMATIC_THEME_SLOTS = (0,)
 # Used when a workbook ships no theme1.xml (the 2013+ defaults).
 _THEME_FALLBACK = {
     "dk1": "#000000", "lt1": "#FFFFFF", "dk2": "#44546A", "lt2": "#E7E6E6",
@@ -328,7 +333,14 @@ def _read_theme(archive, names):
 
 
 def _read_styles(archive, names, theme):
-    """Traits per cell-format index, i.e. what each ``s="N"`` means."""
+    """Traits per cell-format index, i.e. what each ``s="N"`` means.
+
+    A cell format (``cellXfs``) may reference a *named* cell style through its
+    ``xfId`` (``cellStyleXfs``). Excel and WPS apply bold / italic / colour via
+    that chain for many of the built-in styles, so the effective font is the
+    one reached by following ``xfId`` until it stops — the cell's own ``fontId``
+    wins when it is non-default, otherwise the named style's font does.
+    """
     if "xl/styles.xml" not in names:
         return []
     try:
@@ -336,12 +348,17 @@ def _read_styles(archive, names, theme):
     except (ET.ParseError, OSError, KeyError):
         return []
     fonts = []
+    cell_style_xfs = []
     for container in root:
-        if _localname(container.tag) == "fonts":
+        tag = _localname(container.tag)
+        if tag == "fonts":
             for node in container:
                 if _localname(node.tag) == "font":
                     fonts.append(_font_traits(node, theme))
-            break
+        elif tag == "cellStyleXfs":
+            for node in container:
+                if _localname(node.tag) == "xf":
+                    cell_style_xfs.append(_xf_ref(node))
     out = []
     for container in root:
         if _localname(container.tag) != "cellXfs":
@@ -349,12 +366,46 @@ def _read_styles(archive, names, theme):
         for node in container:
             if _localname(node.tag) != "xf":
                 continue
-            try:
-                index = int(node.get("fontId") or 0)
-            except ValueError:
-                index = 0
+            ref = _xf_ref(node)
+            index = _resolve_font(ref, cell_style_xfs)
             out.append(fonts[index] if 0 <= index < len(fonts) else _NEUTRAL)
     return out
+
+
+def _xf_ref(node):
+    """``{"fontId", "xfId"}`` of an ``<xf>`` element (both default to 0/None)."""
+    try:
+        font_id = int(node.get("fontId") or 0)
+    except (TypeError, ValueError):
+        font_id = 0
+    raw = node.get("xfId")
+    try:
+        xf_id = int(raw) if raw is not None else None
+    except ValueError:
+        xf_id = None
+    return {"fontId": font_id, "xfId": xf_id}
+
+
+def _resolve_font(ref, cell_style_xfs):
+    """Effective font index for a cell format, following the named-style chain.
+
+    The cell's own ``fontId`` takes precedence; when it is the default (0) we
+    walk ``xfId`` → ``cellStyleXfs`` (capped depth) and use the first explicit
+    font encountered, so a bold/italic named style is honoured.
+    """
+    if ref["fontId"] != 0:
+        return ref["fontId"]
+    current, visited = ref, 0
+    while current.get("xfId") is not None and visited < 16:
+        style_index = current["xfId"]
+        if not (0 <= style_index < len(cell_style_xfs)):
+            break
+        style_ref = cell_style_xfs[style_index]
+        if style_ref["fontId"] != 0:
+            return style_ref["fontId"]
+        current = style_ref
+        visited += 1
+    return 0
 
 
 def _font_traits(node, theme=None):
@@ -375,8 +426,18 @@ def _font_traits(node, theme=None):
 
 
 def _parse_rpr(node, theme=None):
-    """Override traits carried by a run's ``<rPr>`` element."""
-    traits = {"bold": None, "italic": None, "color": None}
+    """Override traits carried by a run's ``<rPr>`` element.
+
+    ``_local`` marks a run that re-typesets itself (it carries an explicit
+    font face or size). Such a run is a *self-contained* local format: any
+    bold / italic / colour it does not mention is the run's own neutral
+    choice, not inherited from the cell. That is how Excel and WPS render a
+    run the user touched locally, so e.g. turning italic off for part of an
+    italic cell actually stays off. A run whose ``<rPr>`` only toggles
+    bold/italic is a *light* override and inherits the cell's other
+    attributes (standard OOXML behaviour).
+    """
+    traits = {"bold": None, "italic": None, "color": None, "_local": False}
     if node is None:
         return traits
     for child in node:
@@ -387,6 +448,9 @@ def _parse_rpr(node, theme=None):
             traits["italic"] = _flag(child)
         elif name == "color":
             traits["color"] = _color_value(child, theme)
+        elif name in ("sz", "rFont"):
+            # Font face / size present -> the run was re-typeset locally.
+            traits["_local"] = True
     return traits
 
 
@@ -420,11 +484,26 @@ def _string_specs(container, theme=None):
 
 
 def _runs_from_specs(specs, base):
-    """Merge rich-text overrides onto the cell's own traits."""
+    """Merge rich-text overrides onto the cell's own traits.
+
+    * A run with no ``<rPr>`` inherits the cell's format.
+    * A run whose ``<rPr>`` only toggles bold/italic is a *light* override:
+      it inherits the cell for anything it does not set.
+    * A run that re-typesets itself (``_local`` — its ``<rPr>`` carries a
+      font face or size) is *self-contained*: only what it explicitly sets
+      applies, and missing bold / italic / colour default to neutral so a
+      cell-level emphasis does not bleed into a locally re-formatted run.
+    """
     runs = []
     for text, override in specs:
-        traits = dict(base)
-        if override:
+        if override is None or not override.get("_local"):
+            traits = dict(base)
+            if override is not None:
+                for key in ("bold", "italic", "color"):
+                    if override.get(key) is not None:
+                        traits[key] = override[key]
+        else:
+            traits = {"bold": False, "italic": False, "color": None}
             for key in ("bold", "italic", "color"):
                 if override.get(key) is not None:
                     traits[key] = override[key]

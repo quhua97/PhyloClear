@@ -1,12 +1,15 @@
 """Interactive tree canvas: a QGraphicsView with pan, zoom and drag-drop."""
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QEvent, QPoint, QPointF, QRect, QSize, QRectF
 from PySide6.QtGui import QPainter, QColor, QFont, QBrush
 from PySide6.QtWidgets import (
     QGraphicsView, QApplication, QGraphicsItem,
+    QGraphicsTextItem, QGraphicsSimpleTextItem, QRubberBand,
 )
 
-from ..rendering.items import BranchItem, NodeMarkerItem, AnnotationTextItem
+from ..rendering.items import (
+    BranchItem, NodeMarkerItem, AnnotationTextItem, CollapseTriangleItem,
+)
 
 
 class TreeCanvas(QGraphicsView):
@@ -14,6 +17,8 @@ class TreeCanvas(QGraphicsView):
 
     nodeSelected = Signal(object)          # Node or None
     fileDropped = Signal(str)              # absolute path
+    cropSelected = Signal(QRectF)          # scene-rect of a rubber-band selection
+    cropCancelled = Signal()               # crop abandoned (Esc / too-small drag)
 
     # Zoom limits prevent extreme transforms that freeze or crash the view.
     MIN_ZOOM = 0.05
@@ -51,6 +56,15 @@ class TreeCanvas(QGraphicsView):
         # scene coordinate" stays exact, which free panning relies on.
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
 
+        # 0.12: branch hover is decided by geometric picking (just like the
+        # click in _select_at), not by Qt's 1-px hit shape. That requires mouse
+        # move events with *no* button pressed, so mouse tracking has to be on
+        # both the view and its viewport.
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self.viewport().installEventFilter(self)
+        self._hover_node = None
+
         self._pressed = False
         self._dragging = False
         # 1.9: a left press on a movable item (the scale bar) belongs to Qt's
@@ -62,6 +76,12 @@ class TreeCanvas(QGraphicsView):
         self._start_h = 0
         self._start_v = 0
         self._zoom = 1.0
+
+        # 0.15: partial-export rubber-band crop. Off by default so normal
+        # click-to-select / hover / pan behaviour is untouched.
+        self._crop_mode = False
+        self._crop_rubber = None
+        self._crop_origin = None
 
         # Faster item lookup for large scenes (helps hover/selection/zoom).
         try:
@@ -81,11 +101,79 @@ class TreeCanvas(QGraphicsView):
             item = item.parentItem()
         return None
 
+    # -- hover (0.12: geometric, same picker as clicking) ------------------
+    def _hover_root_stem(self, scene_pos, tol):
+        """The root stem is a branch too, but it has no node below ``pick_node``."""
+        stem = self._renderer.root_stem_item
+        if stem is None or self._renderer.tree is None:
+            return None
+        r = stem.boundingRect()
+        a = QPointF(r.left(), r.center().y())
+        b = QPointF(r.right(), r.center().y())
+        if self._renderer._dist_to_segment(scene_pos, a, b) <= tol:
+            return self._renderer.tree.root
+        return None
+
+    def _set_hover_node(self, node):
+        """Apply one hovered branch; ``None`` removes every emphasis."""
+        if node is self._hover_node:
+            return
+        self._hover_node = node
+        self._renderer.set_hovered_node(node)
+        if not self._dragging:
+            self.viewport().setCursor(
+                Qt.CursorShape.PointingHandCursor if node is not None
+                else Qt.CursorShape.ArrowCursor)
+        self.viewport().update()
+
+    def _update_hover(self, pos):
+        """Find the branch under the pointer using the 0.10 geometry picker."""
+        node = None
+        if self._renderer.tree is not None:
+            zoom = abs(self.transform().m11()) or 1.0
+            tol = self._renderer.pick_tolerance(10.0, zoom)
+            # mapFromScene() yields an integer QPoint, mouse events a QPointF;
+            # accept both (mapToScene itself insists on an integer QPoint).
+            point = QPoint(int(round(pos.x())), int(round(pos.y())))
+            scene_pos = self.mapToScene(point)
+            node = self._renderer.pick_node(scene_pos, tol=tol)
+            if node is None:
+                node = self._hover_root_stem(scene_pos, tol)
+        self._set_hover_node(node)
+
+    def clear_hover(self):
+        """Drop the emphasis (scene rebuild / tree change / pointer left)."""
+        self._hover_node = None
+        self._renderer.set_hovered_node(None)
+        if not self._dragging:
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+
+    def eventFilter(self, obj, event):
+        # QAbstractScrollArea does not forward Leave to the view, so watch the
+        # viewport directly: otherwise a branch stays thick after the pointer
+        # leaves the canvas.
+        if obj is self.viewport() and event.type() == QEvent.Type.Leave:
+            self.clear_hover()
+        return super().eventFilter(obj, event)
+
     def mousePressEvent(self, event):
+        # 0.15: partial-export crop. While cropping, a left drag draws a
+        # rubber-band rectangle; it never pans or selects.
+        if self._crop_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._crop_origin = event.position().toPoint()
+            if self._crop_rubber is None:
+                self._crop_rubber = QRubberBand(
+                    QRubberBand.Rectangle, self.viewport())
+            self._crop_rubber.setGeometry(
+                QRect(self._crop_origin, QSize(1, 1)))
+            self._crop_rubber.show()
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             # 1.9: dragging the scale bar is handled by QGraphicsScene. Every
             # other left press starts the (unbounded) pan gesture as before.
             if self._movable_item_at(event.position()) is not None:
+                self.clear_hover()
                 self._item_dragging = True
                 self._pressed = False
                 self._dragging = False
@@ -101,6 +189,12 @@ class TreeCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._crop_mode and self._crop_rubber is not None:
+            rect = QRect(self._crop_origin,
+                         event.position().toPoint()).normalized()
+            self._crop_rubber.setGeometry(rect)
+            event.accept()
+            return
         if self._item_dragging:
             super().mouseMoveEvent(event)
             return
@@ -110,10 +204,12 @@ class TreeCanvas(QGraphicsView):
                 self._dragging = True
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             if self._dragging:
+                self.clear_hover()
                 self.pan_by_pixels(delta.x(), delta.y())
                 event.accept()
                 return
         super().mouseMoveEvent(event)
+        self._update_hover(event.position())
 
     # -- free panning ------------------------------------------------------
     # The tree can be dragged in *any* direction, without the usual limit of
@@ -189,11 +285,16 @@ class TreeCanvas(QGraphicsView):
         ))
 
     def mouseReleaseEvent(self, event):
+        if self._crop_mode:
+            self._finish_crop()
+            event.accept()
+            return
         if self._item_dragging and event.button() == Qt.MouseButton.LeftButton:
             self._item_dragging = False
             super().mouseReleaseEvent(event)
             if self.on_item_drag_finished is not None:
                 self.on_item_drag_finished()
+            self._update_hover(event.position())
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._pressed:
@@ -201,25 +302,122 @@ class TreeCanvas(QGraphicsView):
             if self._dragging:
                 self.setCursor(Qt.CursorShape.ArrowCursor)
                 self._dragging = False
+                self._update_hover(event.position())
                 event.accept()
                 return
             self._dragging = False
             self._select_at(event.position())
+            self._update_hover(event.position())
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
+    # -- partial-export crop (0.15) ----------------------------------------
+    def begin_crop(self):
+        """Enter rubber-band crop mode; the next left-drag picks the region."""
+        self.clear_hover()
+        self._crop_mode = True
+        self._crop_origin = None
+        self._pressed = False
+        self._dragging = False
+        self._item_dragging = False
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def end_crop(self):
+        """Leave crop mode, discarding any in-progress rubber band."""
+        self._crop_mode = False
+        self._crop_origin = None
+        if self._crop_rubber is not None:
+            self._crop_rubber.hide()
+            self._crop_rubber.deleteLater()
+            self._crop_rubber = None
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def _finish_crop(self):
+        """Convert the rubber band to a scene rectangle and report it."""
+        rb = self._crop_rubber
+        self._crop_rubber = None
+        self._crop_mode = False
+        rect = None
+        if rb is not None:
+            geo = rb.geometry()
+            rb.hide()
+            rb.deleteLater()
+            tl = self.mapToScene(geo.topLeft())
+            br = self.mapToScene(geo.bottomRight())
+            rect = QRectF(tl, br).normalized()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        if rect is None or rect.width() < 2 or rect.height() < 2:
+            self.cropCancelled.emit()
+        else:
+            self.cropSelected.emit(rect)
+
+    def keyPressEvent(self, event):
+        # Esc abandons an in-progress crop and returns to normal interaction.
+        if self._crop_mode and event.key() == Qt.Key.Key_Escape:
+            self.end_crop()
+            self.cropCancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _select_at(self, pos):
-        # 2.0: walk the whole stack at this point. Support values and branch
-        # length numbers are plain text items stacked above the branches; they
-        # now map to their node too, so clicking a number selects that branch
-        # instead of clearing the selection and leaving the number blank.
+        """Select the branch nearest to a click (0.10: geometry first).
+
+        A 1-px-wide branch path is a poor hit target: on deep internal branches
+        Qt very often returns a *neighbouring* ``BranchItem`` (or a long text
+        item) instead of the one under the cursor, so the click selects the
+        wrong clade — which looks exactly like "this branch cannot be selected".
+        The 0.09 geometric fallback only ran when Qt returned nothing at all,
+        so it could never repair those wrong hits. 0.10 picks by distance to
+        the real branch segments first and uses Qt hit-testing only as a
+        fallback for non-branch targets. Node markers and collapsed-clade
+        triangles keep priority because their clickable area is unambiguous.
+        """
         self.scene().clearSelection()
-        node = None
-        for item in self.items(pos.toPoint()):
-            node = self._renderer.node_for_item(item)
-            if node is not None:
-                break
+        # Mouse events carry a QPointF; programmatic callers may hand us the
+        # integer QPoint returned by mapFromScene().
+        point = QPoint(int(round(pos.x())), int(round(pos.y())))
+        scene_pos = self.mapToScene(point)
+        hits = self.items(point)
+
+        # Classify the exact hits once. Markers / collapse triangles and tip
+        # labels are unambiguous click targets and keep priority; everything
+        # else (including a neighbouring BranchItem reported by Qt) is decided
+        # by geometry.
+        exact = None       # NodeMarkerItem / CollapseTriangleItem
+        tip_text = None    # a tip label the user clicked directly
+        qt_node = None     # first Qt hit, used only as a last resort
+        for item in hits:
+            n = self._renderer.node_for_item(item)
+            if n is None:
+                continue
+            if qt_node is None:
+                qt_node = n
+            if isinstance(item, (NodeMarkerItem, CollapseTriangleItem)):
+                if exact is None:
+                    exact = n
+            elif isinstance(item, (QGraphicsTextItem, QGraphicsSimpleTextItem,
+                                   AnnotationTextItem)) and n.is_leaf:
+                if tip_text is None:
+                    tip_text = n
+
+        # Tolerance is defined in screen pixels so clicking feels identical at
+        # every zoom level (0.09's 10/_zoom left only 2–4 real pixels on a
+        # fitted tree, too small for a hairline branch).
+        zoom = abs(self.transform().m11()) or 1.0
+        tol = self._renderer.pick_tolerance(14.0, zoom)
+
+        if exact is not None:
+            node = exact
+        elif tip_text is not None:
+            node = tip_text
+        else:
+            node = self._renderer.pick_node(scene_pos, tol=tol)
+            if node is None:
+                # No branch nearby: keep the 2.0 behaviour — a support value,
+                # branch-length number or annotation still selects its node.
+                node = qt_node
         if node is not None:
             # select the matching branch item for visual highlight
             branch = self._renderer.node_to_branch.get(node)
@@ -235,9 +433,26 @@ class TreeCanvas(QGraphicsView):
 
     # -- zoom --------------------------------------------------------------
     def wheelEvent(self, event):
-        factor = self.WHEEL_STEP if event.angleDelta().y() > 0 else 1.0 / self.WHEEL_STEP
-        self._apply_zoom(factor)
-        event.accept()
+        # 0.51: legend hover no longer captures the wheel. A plain wheel always
+        # scrolls the tree (even over the legend); Ctrl+wheel always zooms the
+        # whole tree. Legend zoom remains available in the side panel.
+        ctrl = event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        # 0.06: a plain wheel scrolls the tree up/down; only Ctrl+wheel zooms.
+        # The scroll bars stay in viewport-pixel units even though they are
+        # hidden, so moving them directly scrolls the view reliably.
+        if ctrl:
+            factor = self.WHEEL_STEP if event.angleDelta().y() > 0 else 1.0 / self.WHEEL_STEP
+            self._apply_zoom(factor)
+            event.accept()
+        else:
+            vbar = self.verticalScrollBar()
+            vbar.setValue(vbar.value() - event.angleDelta().y())
+            event.accept()
+        # The tree moved under a stationary pointer: recompute the hover.
+        try:
+            self._update_hover(event.position())
+        except (AttributeError, TypeError):
+            pass
 
     def _apply_zoom(self, factor):
         """Zoom by ``factor``, clamped to a safe range to avoid freezes/crashes."""
@@ -266,6 +481,7 @@ class TreeCanvas(QGraphicsView):
         # Fit the *tree*, not the (possibly grown) scrollable area: panning
         # extends the scene rect, and fitting that would shrink the tree into
         # the corner every time.
+        self.clear_hover()
         rect = self._content_rect()
         # Drop the extra room created by panning, then fit the *tree* (not the
         # grown scrollable area) and re-create the panning room for the new

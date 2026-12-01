@@ -37,6 +37,13 @@ def _format_support(value):
     return _quote_label(value)
 
 
+# Metric keys that are written back by other code paths (the original internal
+# label, imported support, IQ-TREE "100/100" halves) and must NOT be emitted a
+# second time as a generic [&key=value] comment by :meth:`Tree.to_newick`.
+_RESERVED_NEWICK_METRIC_KEYS = frozenset(
+    {"original", "imported", "s1", "s2", "s3", "s4", "s5", "s6"})
+
+
 class Node:
     """A single node in a phylogenetic tree."""
 
@@ -212,6 +219,15 @@ class Tree:
                     label = _format_support(node.support)
                 elif node.name:
                     label = _quote_label(node.name)
+                # 0.07: support imported from another tree (the "Import
+                # support" feature) is written back so it survives a re-export.
+                # It is joined to the existing label with "/" (IQ-TREE
+                # dual-support style); a "*" marks a clade whose topology
+                # differs between the two trees.
+                imp = (getattr(node, "support_metrics", {}) or {}).get("imported")
+                if imp is not None:
+                    s = _format_support(imp)
+                    label = (label + "/" + s) if label else s
                 body = "(" + inner + ")" + label
 
             ann = node.annotations.get("annotation")
@@ -233,6 +249,24 @@ class Tree:
                             else str(value))
                     pieces.append("%s:%s" % (key, text))
                 body += "[" + ";".join(pieces) + "]"
+            # 0.23: any other metric (e.g. the population-mutation parameter
+            # "theta" produced by the Theta analysis) is written as a generic
+            # [&key=value] comment. It round-trips through PhyloClear's own
+            # Newick parser (which reads arbitrary key=value pairs into
+            # ``support_metrics``) and therefore appears as a colouring axis on
+            # reload. Reserved / already-written keys are skipped.
+            extra_keys = [k for k in metrics
+                          if k not in _RESERVED_NEWICK_METRIC_KEYS
+                          and k not in ic_keys]
+            if extra_keys:
+                pieces = []
+                for key in sorted(extra_keys):
+                    value = metrics[key]
+                    text = (_format_number(value)
+                            if isinstance(value, (int, float)) and not isinstance(value, bool)
+                            else str(value))
+                    pieces.append("%s=%s" % (key, text))
+                body += "[&" + ";".join(pieces) + "]"
             return body
 
         return rec(self.root) + ";\n"
@@ -367,7 +401,8 @@ class Tree:
         Biopython's ``root_with_outgroup`` both delete it ("if the original root
         is bifurcating, it is removed"); we do the same and merge the two edge
         lengths. Nodes that carry a name or a support value are kept so no
-        information is lost.
+        information is lost (the named root of a rerooted tree, e.g. an outgroup
+        label, must survive).
         """
         if node is None or node.parent is None or len(node.children) != 1:
             return False
@@ -392,9 +427,17 @@ class Tree:
         A new root is created on that branch at fraction ``frac`` of its length
         from ``node`` (0.5 = midpoint). ``node`` becomes one child of the new
         root; the rest of the tree (everything above the cut) is reversed and
-        becomes the other child. Branch lengths on the cut edge are split and
-        every other edge length is preserved by transferring it to the new
-        child that now carries it.
+        hangs beneath the new root. Branch lengths are preserved exactly.
+
+        Rerooting only moves the rooting: the underlying *unrooted* tree (and
+        therefore every internal edge with its support) is unchanged. Because
+        the topological reversal flips parent/child along the cut path, a
+        support stored on a node would otherwise be carried onto the wrong
+        clade. To keep labels correct we snapshot the unrooted edge->support
+        mapping first and re-bind each edge's support from it afterwards. A
+        trifurcating root (as written by RAxML) is handled correctly: its third
+        branch simply stays attached to the former root, which becomes an
+        ordinary internal node.
 
         If ``node`` is already the root, this is a no-op.
         """
@@ -402,19 +445,44 @@ class Tree:
             return  # already the root
         frac = max(0.0, min(1.0, frac))
         old_root = self.root
+        # Snapshot the unrooted edge -> support map. Rerooting never changes the
+        # underlying unrooted tree, so every internal edge keeps its support;
+        # we re-bind supports from this map after the rooting relocates nodes.
+        edge_content = self._snapshot_edge_content()
         parent = node.parent
-        parent_up = parent.parent  # original up-neighbour of `parent` (may be None)
         cut_length = node.branch_length
 
-        # Snapshot original parent pointers and branch lengths. Edge lengths are
-        # stored on the child node, so these maps let us transfer lengths
-        # correctly after we reverse the path above the cut.
-        orig_parent = {n: n.parent for n in self.nodes}
+        # Snapshot branch lengths: the reversal re-uses them and would otherwise
+        # read values it has already overwritten.
         orig_bl = {n: n.branch_length for n in self.nodes}
 
         # Detach the down side (`node`) from its parent.
-        parent.children.remove(node)
+        if node in parent.children:
+            parent.children.remove(node)
         node.parent = None
+
+        # The up side of the cut is the chain parent -> ... -> old_root. Reverse
+        # it so that `parent` becomes the top of that chain and `old_root` ends
+        # up as its deepest node. This keeps the unrooted topology intact (so
+        # supports can be re-bound from the snapshot) and works for
+        # multifurcating roots too.
+        chain = [parent]
+        x = parent.parent
+        while x is not None:
+            chain.append(x)
+            x = x.parent
+        for i in range(1, len(chain)):
+            upper = chain[i - 1]
+            lower = chain[i]
+            # `lower` used to be the parent of `upper`; flip the link.
+            if upper in lower.children:
+                lower.children.remove(upper)
+            if lower not in upper.children:
+                upper.children.append(lower)
+            lower.parent = upper
+            # The edge between them keeps its original length, now carried by
+            # the new child `lower`.
+            lower.branch_length = orig_bl[upper]
 
         # Build the new root spanning the two sides of the cut. The cut edge is
         # split: new_root -> node (length L*frac) and new_root -> parent
@@ -426,45 +494,169 @@ class Tree:
         parent.parent = new_root
         parent.branch_length = (cut_length * (1.0 - frac)) if cut_length is not None else None
 
-        if parent_up is None:
-            # `parent` was the old root: nothing above the cut to reverse.
-            self.root = new_root
-            # `parent` (the old root) may now be a redundant degree-2 node.
-            self._suppress_unary(parent)
-            self.index_nodes()
-            return
-
-        # Reverse the chain from `parent_up` up to the old root. Each node on
-        # the path gets a new parent equal to the node below it, and its branch
-        # length becomes the length of that edge (originally stored on the
-        # child, i.e. orig_bl[down_neighbour]).
-        parent_up.parent = parent
-        if parent in parent_up.children:
-            parent_up.children.remove(parent)  # `parent` is now its parent
-        if parent_up not in parent.children:
-            parent.children.append(parent_up)  # parent_up becomes child of parent
-        parent_up.branch_length = orig_bl[parent]  # edge (parent_up, parent)
-
-        u = parent_up
-        while True:
-            v = orig_parent[u]  # original up-neighbour of u (None at old root)
-            if v is None:
-                break
-            # v becomes a child of u (reversed): drop the old parent->child
-            # link and adopt v beneath u.
-            v.parent = u
-            if v not in u.children:
-                u.children.append(v)
-            if u in v.children:
-                v.children.remove(u)
-            v.branch_length = orig_bl[u]  # edge (v, u) now carried by v
-            u = v
-
         self.root = new_root
-        # The former root is left with a single child after the reversal; drop
-        # that redundant degree-2 node (standard behaviour of ape / Biopython).
+        # The former root is left with a single child only when ``node`` used to
+        # be its direct child; in that (and only that) case it is a redundant
+        # degree-2 node that standard rerooting (ape / Biopython) deletes.
         self._suppress_unary(old_root)
         self.index_nodes()
+        # Re-bind support labels so they follow their (invariant) bipartitions.
+        self._rebind_edge_content(edge_content)
+
+    def unroot(self):
+        """Convert a rooted tree into its *unrooted* (trifurcating-root) form.
+
+        A tree that was re-rooted on the branch leading to an outgroup has a
+        bifurcating root sitting on a single unrooted edge. ``unroot`` moves the
+        root onto one of that edge's endpoints so the root node gains a third
+        neighbour, yielding the standard unrooted representation (a trifurcating
+        root) with no basal root edge. Branch lengths and every internal
+        bipartition/support are preserved: the two root-edge lengths are merged
+        into the single edge that now connects the old root's two subtrees.
+
+        Returns ``True`` if the tree was changed, ``False`` if it was already
+        unrooted (root already has >= 3 children) or cannot be unrooted.
+        """
+        root = self.root
+        if root is None or len(root.children) < 2:
+            return False
+        if len(root.children) >= 3:
+            return False  # already unrooted
+        # Pick the first root child that is internal (has its own children) so
+        # the new root becomes a genuine trifurcation.
+        pivot = None
+        for ch in root.children:
+            if len(ch.children) >= 1:
+                pivot = ch
+                break
+        if pivot is None:
+            return False  # nothing to pivot onto (e.g. a 2-tip tree)
+        other = root.children[1] if root.children[0] is pivot else root.children[0]
+        a_len = pivot.branch_length or 0.0
+        b_len = other.branch_length or 0.0
+        # Detach the two old root children and rebuild the root as `pivot`, with
+        # the former `other` subtree hanging directly off it.
+        root.children = []
+        pivot.children = list(pivot.children) + [other]
+        pivot.parent = None
+        pivot.branch_length = None  # the new root has no incoming edge
+        other.parent = pivot
+        other.branch_length = a_len + b_len  # preserve the total A<->B path
+        self.root = pivot
+        self.index_nodes()
+        return True
+
+    def _snapshot_edge_content(self):
+        """Snapshot every internal edge's (support, support_metrics) keyed by its
+        canonical *unrooted* bipartition.
+
+        ``support_metrics`` is the per-metric dictionary (e.g. ``{"original":
+        100}`` for a plain RAxML tree, or the IQ-TREE / QuartetScores metrics)
+        that the renderer actually displays and that ``to_newick`` writes back.
+        Rerooting only moves the rooting point; the underlying unrooted tree
+        (and thus every internal edge with its support) is unchanged, so this
+        mapping is the invariant we preserve across a reroot.
+
+        A degree-2 relay node shares a bipartition with the real internal edge;
+        in that case we keep the record that actually carries a support value
+        rather than overwriting it with the relay's ``None``. A binary root (two
+        internal children) describes a single unrooted edge; a multifurcating
+        root contributes one internal edge per child.
+
+        NOTE: the internal node *name* is deliberately not part of the snapshot.
+        Re-binding it would overwrite legitimate clade/label names (e.g. an
+        outgroup label) that happen to sit on a relay node, and the renderer /
+        exporter read support from ``support`` / ``support_metrics``, not
+        ``name`` (``to_newick`` uses ``node.support`` first, falling back to
+        ``node.name`` only when support is absent).
+        """
+        u = frozenset(l.name for l in self.root.iter_leaves())
+        m = {}
+
+        def put(key, support, metrics):
+            if key not in m:
+                m[key] = (support, dict(metrics))
+            else:
+                # Prefer a record that actually carries a support value (a relay
+                # node's edge would otherwise clobber the real one).
+                cur = m[key]
+                if cur[0] is None and support is not None:
+                    m[key] = (support, dict(metrics))
+
+        root = self.root
+        rc = root.children
+        for n in self.nodes:
+            if n is root or n.is_leaf:
+                continue
+            for ch in n.children:
+                if ch.is_leaf:
+                    continue
+                below = frozenset(l.name for l in ch.iter_leaves())
+                put(frozenset((below, u - below)), ch.support, ch.support_metrics)
+        if len(rc) == 2 and not rc[0].is_leaf and not rc[1].is_leaf:
+            a, b = rc[0], rc[1]
+            below = frozenset(l.name for l in a.iter_leaves())
+            key = frozenset((below, u - below))
+            if a.support is not None:
+                put(key, a.support, a.support_metrics)
+            else:
+                put(key, b.support, b.support_metrics)
+        elif len(rc) >= 2:
+            for ch in rc:
+                if ch.is_leaf:
+                    continue
+                below = frozenset(l.name for l in ch.iter_leaves())
+                put(frozenset((below, u - below)), ch.support, ch.support_metrics)
+        return m
+
+    def _rebind_edge_content(self, content_map):
+        """Re-bind each internal edge's (support, support_metrics) from
+        ``content_map`` (keyed by the canonical unrooted bipartition), so that
+        rerooting does not displace the displayed support label -- or its
+        per-metric values -- onto the wrong clade.
+
+        This replaces the previous support-only re-bind: the renderer reads the
+        ``support_metrics`` dictionary (not just ``node.support``), so that
+        dictionary must travel with its bipartition too, otherwise the
+        *visible* support number ends up on the wrong branch after a reroot.
+        """
+        u = frozenset(l.name for l in self.root.iter_leaves())
+        root = self.root
+        rc = root.children
+
+        def apply(node, rec):
+            support, metrics = rec
+            node.support = support
+            node.support_metrics.clear()
+            node.support_metrics.update(metrics)
+
+        for n in self.nodes:
+            if n is root or n.is_leaf:
+                continue
+            for ch in n.children:
+                if ch.is_leaf:
+                    continue
+                below = frozenset(l.name for l in ch.iter_leaves())
+                key = frozenset((below, u - below))
+                if key in content_map:
+                    apply(ch, content_map[key])
+        if len(rc) == 2 and not rc[0].is_leaf and not rc[1].is_leaf:
+            a, b = rc[0], rc[1]
+            below = frozenset(l.name for l in a.iter_leaves())
+            key = frozenset((below, u - below))
+            if key in content_map:
+                # Both children describe the *same* unrooted root edge, so they
+                # must carry the same content.
+                apply(a, content_map[key])
+                apply(b, content_map[key])
+        elif len(rc) >= 2:
+            for ch in rc:
+                if ch.is_leaf:
+                    continue
+                below = frozenset(l.name for l in ch.iter_leaves())
+                key = frozenset((below, u - below))
+                if key in content_map:
+                    apply(ch, content_map[key])
 
     def reroot_at_node(self, node):
         """Reroot the tree so that ``node`` ITSELF becomes the new root.

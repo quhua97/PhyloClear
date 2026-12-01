@@ -15,6 +15,8 @@ from .newick import NewickError, parse_newick_string
 
 _BLOCK_RE = re.compile(r"(?i)\bbegin\s+(\w+)\s*;")
 _END_RE = re.compile(r"(?i)\bend\s*;")
+# Single-level [...] comment (no nesting handled).
+_COMMENT_RE = re.compile(r"\[([^\[\]]*)\]")
 _TRANSLATE_RE = re.compile(
     r"(?i)\btranslate\s*([^;]*?)\s*;", re.DOTALL
 )
@@ -24,20 +26,40 @@ _TREE_CMD_RE = re.compile(
 )
 
 
-def _strip_comments(text):
-    """Remove NEXUS [...] comments (no nesting is handled here)."""
+def _strip_comments(text, keep_label=True):
+    """Remove NEXUS [...] comments, optionally keeping ``[&label=...]``.
+
+    IQ-TREE and ASTRAL store a node's support value as a ``[&label=X]``
+    comment sitting right after the closing parenthesis of a clade (e.g.
+    ``((a,b)[&label=100]:0.1)``). Those comments carry real support data and
+    must reach the Newick parser, so they are preserved while every other
+    comment (``[&R]``, ``[&U]``, ``[&new_name=...]``, ...) is stripped as
+    before. Nesting is not handled (these comments are always single-level).
+    """
+    if not keep_label:
+        # Fall back to the old behaviour for callers that do not want labels.
+        out = []
+        depth = 0
+        for ch in text:
+            if ch == "[":
+                depth += 1
+                continue
+            if ch == "]":
+                if depth > 0:
+                    depth -= 1
+                continue
+            if depth == 0:
+                out.append(ch)
+        return "".join(out)
     out = []
-    depth = 0
-    for ch in text:
-        if ch == "[":
-            depth += 1
-            continue
-        if ch == "]":
-            if depth > 0:
-                depth -= 1
-            continue
-        if depth == 0:
-            out.append(ch)
+    pos = 0
+    for m in _COMMENT_RE.finditer(text):
+        out.append(text[pos:m.start()])
+        inner = m.group(1)
+        if re.match(r"\s*&?\s*label\b", inner, re.IGNORECASE):
+            out.append("[" + inner + "]")
+        pos = m.end()
+    out.append(text[pos:])
     return "".join(out)
 
 

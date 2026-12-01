@@ -4,5 +4,5 @@ A from-scratch Python reimplementation of the functionality of FigTree.
 Licensed under GPL-3.0-or-later.
 """
 
-__version__ = "0.04"
+__version__ = "0.70"
 __app_name__ = "PhyloClear"
