@@ -1,6 +1,6 @@
 ## 运行 / Running
 
-双击 **`PhyloClear_0.70.exe`** 即可启动。它是免 Python 环境的单文件程序，已内置全部依赖、图标与启动画面。
+双击 **`PhyloClear_X.XX.exe`** 即可启动。
 
 ## 功能特性 / Features
 
