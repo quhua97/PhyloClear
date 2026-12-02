@@ -8,6 +8,7 @@ Run with:  python main.py [tree_file]
 import os
 import sys
 import traceback
+import multiprocessing
 
 # Ensure the project root is on sys.path when run as a script.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +20,7 @@ from phyloview import settings as settings_mod
 from phyloview.app_icon import app_icon
 from phyloview.i18n import Translator
 from phyloview.ui import MainWindow
+from phyloview.ui.theme import apply_theme  # 0.49: clean scientific A theme
 
 
 def _log_dir():
@@ -56,7 +58,13 @@ sys.excepthook = _excepthook
 
 
 def main():
+    # Required for multiprocessing (EQP-IC quartet counting) to work in the
+    # frozen Windows executable: without this, spawned worker processes re-run
+    # main() and recursively spawn more, hanging the app.
+    multiprocessing.freeze_support()
+
     app = QApplication(sys.argv)
+    apply_theme(app)  # 0.49: one consistent cool-grey/cyan-blue shell
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setWindowIcon(app_icon())
@@ -69,6 +77,38 @@ def main():
     # the tree it belongs to together with all of its settings.
     window = MainWindow(translator, persist=True)
     window.show()
+
+    # 0.70: dismiss the PyInstaller native splash once the main window is up.
+    # Use Win32 directly: importing pyi_splash in the GUI thread can block on
+    # its IPC socket in some PyInstaller builds.
+    if getattr(sys, "frozen", False):
+        import threading
+        def _dismiss_native_splash():
+            import ctypes
+            import ctypes.wintypes as wt
+            import time as _t
+            _u = ctypes.windll.user32
+            _PROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+            _deadline = _t.time() + 45
+            while _t.time() < _deadline:
+                _hits = []
+                def _cb(h, lp):
+                    if _u.IsWindowVisible(h):
+                        _n = _u.GetWindowTextLengthW(h)
+                        _b = ctypes.create_unicode_buffer(_n + 1)
+                        _u.GetWindowTextW(h, _b, _n + 1)
+                        _cls = ctypes.create_unicode_buffer(256)
+                        _u.GetClassNameW(h, _cls, 256)
+                        if _cls.value == "TkTopLevel" and _b.value == "tk":
+                            _hits.append(h)
+                    return True
+                _u.EnumWindows(_PROC(_cb), 0)
+                if _hits:
+                    for _h in _hits:
+                        _u.PostMessageW(_h, 0x0010, 0, 0)  # WM_CLOSE
+                    return
+                _t.sleep(0.1)
+        threading.Thread(target=_dismiss_native_splash, daemon=True).start()
 
     # optional: a tree OR a settings file passed on the command line
     if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
