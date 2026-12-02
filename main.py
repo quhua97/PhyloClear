@@ -15,12 +15,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from phyloview import __app_name__, __version__
-from phyloview import settings as settings_mod
-from phyloview.app_icon import app_icon
-from phyloview.i18n import Translator
-from phyloview.ui import MainWindow
-from phyloview.ui.theme import apply_theme  # 0.49: clean scientific A theme
+from phyloclear import __app_name__, __version__
+from phyloclear import settings as settings_mod
+from phyloclear.app_icon import app_icon
+from phyloclear.i18n import Translator
+from phyloclear.ui import MainWindow
+from phyloclear.ui.theme import apply_theme  # 0.49: clean scientific A theme
 
 
 def _log_dir():
@@ -36,7 +36,7 @@ def _excepthook(exc_type, exc_value, exc_tb):
     """Log any uncaught exception instead of silently exiting."""
     text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
     try:
-        with open(os.path.join(_log_dir(), "phyloview_error.log"), "a",
+        with open(os.path.join(_log_dir(), "phyloclear_error.log"), "a",
                   encoding="utf-8") as fh:
             fh.write(text + "\n")
     except Exception:  # noqa: BLE001
@@ -47,7 +47,7 @@ def _excepthook(exc_type, exc_value, exc_tb):
             QMessageBox.critical(
                 None, "PhyloClear",
                 "An unexpected error occurred:\n\n%s\n\n"
-                "Details were written to phyloview_error.log" % exc_value,
+                "Details were written to phyloclear_error.log" % exc_value,
             )
     except Exception:  # noqa: BLE001
         pass
